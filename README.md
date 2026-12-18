@@ -268,3 +268,31 @@ Colab GPU availability and contention vary. The included results are a smoke tes
 ## Attribution and scope
 
 ManimGX is maintained by Academa Labs; this repository only supplies a Colab deployment profile and helpers. ManimGX's own source, trademarks, bundled components, and licenses remain with their respective owners. See the upstream [ManimGX repository](https://github.com/academa-labs/manimgx) and its license notices.
+
+## Optional vector SVG importer plugin
+
+The kit also includes an **opt-in** SVG paint/clip compatibility plugin at
+[`plugins/svg_vector/`](plugins/svg_vector/). It does not patch or replace ManimGX's
+stock importer unless a scene explicitly calls its installer.
+
+After `gx_magic.setup()` has registered notebook magics, add the plugin directory:
+
+```python
+%manimgx_plugins add /content/manimgx-kit/plugins/svg_vector
+```
+
+Then use it in a scene:
+
+```python
+from manimgx import SVGMobject
+from svg_vector import install_svg_paint_patch
+
+install_svg_paint_patch()  # before constructing SVG mobjects
+art = SVGMobject("/content/art.svg")
+```
+
+The plugin handles vector-native linear-gradient paint and a supported subset of `clipPath`;
+other SVG features retain best-effort fallbacks. See its [README](plugins/svg_vector/README.md)
+for setup, limitations, a sample scene and a standalone regression test. This plugin is a
+companion module, so its import is `from svg_vector ...`; it does not add `manimgx.svg_vector`
+to the official ManimGX package.
