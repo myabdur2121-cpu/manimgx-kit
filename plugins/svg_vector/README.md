@@ -1,30 +1,38 @@
-# ManimGX SVG Vector Importer (opt-in plugin)
+# ManimGX SVG Vector Importer (isolated plugin)
 
-This plugin provides `install_svg_paint_patch()` and `VectorSVG` as a companion module.
-It is deliberately **not** installed automatically: ManimGX's stock `SVGMobject` behavior
-remains the default until a scene explicitly calls the installer.
+This plugin provides a dedicated `VectorSVG` subclass for enhanced vector paint and clip
+handling. It never replaces or monkey-patches `manimgx.SVGMobject`; stock imports and all other
+ManimGX APIs remain untouched. SVG geometry stays vector-native: this plugin has no raster/image
+fallback.
 
 ## Google Colab setup
 
-Run after the kit repository has been cloned and `gx_magic.setup()` has registered the
-`%manimgx_plugins` magic:
+After the kit repository has been cloned and `gx_magic.setup()` has registered the
+`%manimgx_plugins` magic, add this plugin directory (adjust the path if your checkout uses a
+different folder name):
 
 ```python
 %manimgx_plugins add /content/manimgx-kit/plugins/svg_vector
 ```
 
-Then in a scene cell:
+Use the isolated class in a scene:
 
 ```python
-from manimgx import SVGMobject
 from svg_vector import install_svg_paint_patch
 
-install_svg_paint_patch()  # before constructing SVG mobjects
-art = SVGMobject("/content/art.svg")
+VectorSVG = install_svg_paint_patch(gradient_samples=24)
+art = VectorSVG("/content/art.svg", height=4)
 ```
 
-The importer patch is process-local. Calling it a second time updates the gradient sample
-count without stacking another copy of the patch. Importing `svg_vector` alone has no effect.
+Or import the class directly:
+
+```python
+from svg_vector import VectorSVG
+art = VectorSVG("/content/art.svg", height=4)
+```
+
+`install_svg_paint_patch()` configures and returns the isolated class. It does not alter
+`manimgx.SVGMobject`. Importing the plugin alone also changes nothing.
 
 ## Regular Python / CLI usage
 
@@ -35,18 +43,23 @@ PYTHONPATH=/path/to/manimgx-kit/plugins/svg_vector:$PYTHONPATH \
   manimgx render scene.py MyScene
 ```
 
-The scene can use the same imports shown above.
+The scene can use the same `VectorSVG` imports shown above.
 
 ## Scope and limitations
 
-- SVG geometry remains vector-native; the patch does not rasterize the artwork.
-- Linear gradients and a supported subset of SVG `clipPath` are handled.
-- Radial gradients and patterns may be approximated; unsupported vector effects or SVG features
-  produce warnings/fallbacks and are not promised to match a browser exactly.
-- Clipping uses `skia-pathops` (`import pathops`), already present in normal native ManimGX
-  installations; platforms without that dependency retain the stock fallback.
-- `install_svg_paint_patch()` changes the `SVGMobject` class for the current Python process.
-  Call it before making any SVG objects that should use the enhanced behavior.
+- SVG geometry remains vector paths; no SVG is converted to PNG/JPEG.
+- Linear gradients and a tested subset of `clipPath` are handled by the compatibility layer.
+- Radial gradients are approximated with nested vector bands; simple pattern tiles are repeated as
+  clipped vector paths. Neither is browser-identical for every SVG feature.
+- Basic single-style `<text>` nodes are emitted as ManimGX glyph paths (vector geometry); complex
+  text layout, per-span styling, and font matching are not fully covered. Unsupported effects and
+  paint-server constructs may warn or use a vector fallback.
+- Clipping uses `skia-pathops` (`import pathops`), present in normal native ManimGX installs.
+- The patch only affects objects created as `VectorSVG`; stock `SVGMobject` and non-SVG ManimGX
+  operations are left unchanged.
 
-The tests under `tests/` check the stock-default behavior, explicit installation, gradient
-sampling, cache-key updates, and the legacy `VectorSVG` adapter.
+Run the smoke test in the ManimGX environment:
+
+```bash
+PYTHONPATH=plugins/svg_vector python plugins/svg_vector/tests/test_svg_vector_plugin.py
+```

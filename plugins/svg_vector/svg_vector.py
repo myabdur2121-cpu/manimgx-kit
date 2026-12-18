@@ -2,12 +2,14 @@
 
 ManimGX's stock SVGMobject handles paths/shapes/groups/<use>, but its current
 style bridge reduces paint servers to one Color and does not apply clip paths.
-This patch keeps geometry vector-native, supports common userSpaceOnUse and
-objectBoundingBox clips, and maps simple linear gradients to sampled fill ramps.
-Radial/pattern paints remain approximations; unsupported vector effects are warned.
+This opt-in subclass keeps geometry vector-native, supports common clips and sampled
+linear gradients, approximates radial gradients with vector bands, tiles simple vector
+patterns, and turns basic SVG text into glyph paths. Complex SVG effects remain limited.
 """
 from __future__ import annotations
 
+import copy
+import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -169,7 +171,31 @@ def _parse_servers(svg_path: Path):
                     "spread": elem.get("spreadMethod", "pad"),
                 }
             else:
-                radial[ident] = {"stops": stops}
+                units = effective_units(elem)
+                cx = gradient_coord(elem.get("cx"), "50%", units, "x")
+                cy = gradient_coord(elem.get("cy"), "50%", units, "y")
+                fx = gradient_coord(elem.get("fx"), elem.get("cx") or "50%", units, "x")
+                fy = gradient_coord(elem.get("fy"), elem.get("cy") or "50%", units, "y")
+
+                def radial_radius(raw, default):
+                    value = (default if raw is None else raw).strip()
+                    if value.endswith("%"):
+                        fraction = float(value[:-1]) / 100.0
+                        if units == "objectBoundingBox":
+                            return fraction
+                        return fraction * float(np.hypot(vb[2], vb[3]) / np.sqrt(2))
+                    return float(re.sub(r"(?:px|pt|pc|mm|cm|in|em|ex)$", "", value))
+
+                radial[ident] = {
+                    "stops": stops,
+                    "units": units,
+                    "center": (cx, cy),
+                    "focus": (fx, fy),
+                    "radius": radial_radius(elem.get("r"), "50%"),
+                    "inner_radius": radial_radius(elem.get("fr"), "0%"),
+                    "matrix": _matrix_from_svg(elem.get("gradientTransform")),
+                    "spread": elem.get("spreadMethod", "pad"),
+                }
         elif tag == "pattern":
             # Pattern geometry is currently not tiled/clipped by ManimGX's importer.
             # Preserve a useful solid fallback color and report this explicitly.
@@ -194,7 +220,17 @@ def _parse_servers(svg_path: Path):
                 fallback = "#%02x%02x%02x" % avg
             else:
                 fallback = "#777777"
-            patterns[ident] = {"color": fallback}
+            patterns[ident] = {
+                "color": fallback,
+                "element": elem,
+                "units": elem.get("patternUnits", "objectBoundingBox"),
+                "content_units": elem.get("patternContentUnits", "userSpaceOnUse"),
+                "x": elem.get("x", "0"),
+                "y": elem.get("y", "0"),
+                "width": elem.get("width", "0"),
+                "height": elem.get("height", "0"),
+                "matrix": _matrix_from_svg(elem.get("patternTransform")),
+            }
 
     gradient_elements = {
         elem.get("id"): elem
@@ -314,6 +350,327 @@ def _linear_direction(shape, gradient: dict) -> np.ndarray:
     return _linear_geometry(shape, gradient)[0]
 
 
+def _svg_text_to_vector_mobject(owner, shape):
+    """Convert a basic SVG text node to ManimGX glyph paths, without rasterization."""
+    values=getattr(shape,"values",{}) or {}
+    attrs=values.get("attributes",{}) or {}
+    text_content=str(getattr(shape,"text","") or attrs.get("text","") or values.get("text", ""))
+    if not text_content:
+        return None
+    style=dict(values)
+    style.update(values.get("attributes",{}) or {})
+    family=str(style.get("font-family",getattr(shape,"font_family","sans-serif"))).split(",")[0].strip().strip("\\\"'")
+    try:
+        font_size=float(re.sub(r"(?:px|pt|pc|mm|cm|in|em|ex)$","",str(style.get("font-size",getattr(shape,"font_size",16)))))
+    except (ValueError,TypeError):
+        font_size=16.0
+    if font_size<=0:
+        return None
+    try:
+        weight_number=int(float(style.get("font-weight",getattr(shape,"font_weight",400))))
+    except (ValueError,TypeError):
+        weight_number=400
+    weight="BOLD" if weight_number>=600 else "NORMAL"
+    slant_value=str(style.get("font-style",getattr(shape,"font_style","normal"))).lower()
+    slant="ITALIC" if slant_value in {"italic","oblique"} else "NORMAL"
+    fill=getattr(shape,"fill",None)
+    color=getattr(fill,"hexrgb",style.get("fill","#000000")) if fill is not None else "#000000"
+    text_mob=m.Text(text_content,font=family or "sans-serif",font_size=font_size,weight=weight,slant=slant,color=color)
+    # ManimGX text is authored in em-sized scene units; SVG user coordinates are px-like.
+    # 72 maps the default text em to SVG CSS-pixel coordinates without rasterization.
+    text_mob.scale(72.0)
+    baseline_value=getattr(shape,"y",None)
+    if baseline_value is None:
+        baseline_value=style.get("y",0) or 0
+    x_value=getattr(shape,"x",None)
+    if x_value is None:
+        x_value=style.get("x",0) or 0
+    baseline=float(baseline_value)
+    x=float(x_value)
+    text_anchor=str(style.get("text-anchor","start")).lower()
+    width=text_mob.width
+    center_x=x if text_anchor=="start" else (x-width/2 if text_anchor=="middle" else x-width)
+    # Glyph paths are centered by Text; this places their baseline at the SVG y value.
+    baseline_from_center=-0.30*text_mob.height
+    center_y=baseline+baseline_from_center
+    text_mob.flip(m.RIGHT)
+    text_mob.move_to([center_x+width/2,center_y,0])
+    try:
+        opacity=_number(style.get("opacity"),1.0)*_number(style.get("fill-opacity"),getattr(fill,"opacity",1.0))
+    except (TypeError,ValueError):
+        opacity=1.0
+    text_mob.set_fill(color,opacity=opacity,family=True)
+    stroke=getattr(shape,"stroke",None)
+    if stroke is not None:
+        stroke_opacity=getattr(stroke,"opacity",None)
+        if stroke_opacity is None:
+            stroke_opacity=1.0
+        text_mob.set_stroke(stroke.hexrgb,width=float(getattr(shape,"stroke_width",1) or 1),
+                            opacity=opacity*float(stroke_opacity),family=True)
+    matrix=getattr(shape,"transform",None)
+    if getattr(shape,"apply",False) and matrix is not None:
+        owner.handle_transform(text_mob,matrix)
+    return text_mob
+
+
+def _radial_gradient_mobjects(owner, shape, gradient, clip_refs, stock_get):
+    """Approximate a radial SVG gradient with clipped, solid-color vector bands."""
+    import pathops
+
+    target = _pathops_from_element(shape, close_open=True, apply_transform=True)
+    if not bool(target):
+        return stock_get(shape)
+    left, top, right, bottom = map(float, target.bounds)
+    width, height = max(right-left, 1e-9), max(bottom-top, 1e-9)
+    units = gradient.get("units", "objectBoundingBox")
+    cx, cy = gradient.get("center", (0.5, 0.5))
+    fx, fy = gradient.get("focus", (cx, cy))
+    radius = max(float(gradient.get("radius", 0.5)), 1e-9)
+    inner_radius = max(0.0, min(float(gradient.get("inner_radius", 0.0)), radius))
+    transform = gradient.get("matrix", se.Matrix())
+    transform_coeffs = (transform.a, transform.b, transform.c, transform.d, transform.e, transform.f)
+    object_bbox_coeffs = (width, 0.0, 0.0, height, left, top)
+
+    def disk(scale: float):
+        # Offset focal points are represented by moving the vector bands toward the
+        # gradient centre as t advances; centered gradients remain concentric.
+        t = scale
+        center_x = fx + (cx-fx) * t
+        center_y = fy + (cy-fy) * t
+        r = radius * t
+        if units == "objectBoundingBox":
+            ellipse = se.Ellipse(cx=center_x, cy=center_y, rx=r, ry=r)
+            path = _pathops_from_element(ellipse, close_open=True, apply_transform=False)
+            if not np.allclose(transform_coeffs, (1,0,0,1,0,0), atol=1e-10):
+                path = path.transform(*transform_coeffs)
+            return path.transform(*object_bbox_coeffs)
+        ellipse = se.Ellipse(cx=center_x, cy=center_y, rx=r, ry=r)
+        path = _pathops_from_element(ellipse, close_open=True, apply_transform=False)
+        if not np.allclose(transform_coeffs, (1,0,0,1,0,0), atol=1e-10):
+            path = path.transform(*transform_coeffs)
+        return path
+
+    clips = []
+    for ident, reference_matrix, object_bbox in clip_refs:
+        clips.append(_clip_path_geometry(owner._svg_document, ident, reference_matrix, object_bbox))
+
+    sample_count = max(8, int(getattr(owner, "gradient_samples", 24)))
+    colors, opacities = _sample_stops(
+        gradient.get("stops", []), sample_count,
+        spread=gradient.get("spread", "pad"),
+    )
+    layers = []
+    for i in range(sample_count):
+        t0, t1 = i / sample_count, (i + 1) / sample_count
+        outer = disk(t1)
+        if not bool(outer):
+            continue
+        if i == 0 and inner_radius <= 1e-12:
+            band = outer
+        else:
+            inner_t = inner_radius / radius + (1 - inner_radius / radius) * t0
+            inner = disk(inner_t)
+            band = pathops.op(outer, inner, pathops.PathOp.DIFFERENCE) if bool(inner) else outer
+        band = pathops.op(target, band, pathops.PathOp.INTERSECTION)
+        for clip in clips:
+            band = pathops.op(band, clip, pathops.PathOp.INTERSECTION)
+        if not bool(band):
+            continue
+        color = se.Color(colors[i])
+        painted = _new_clipped_shape(shape, _pathops_to_d(band), color, paint_spec=colors[i])
+        original_values = getattr(shape, "values", {}) or {}
+        try:
+            base_opacity = _number(original_values.get("fill-opacity"), 1.0)
+        except (TypeError, ValueError):
+            base_opacity = 1.0
+        fill_opacity = base_opacity * opacities[i]
+        painted.values["fill-opacity"] = str(fill_opacity)
+        painted.values.setdefault("attributes", {})["fill-opacity"] = str(fill_opacity)
+        layer = stock_get(painted)
+        if layer is not None:
+            layers.append(layer)
+
+    # Preserve the source stroke as a separate vector outline above the gradient bands.
+    if getattr(shape, "stroke", None) is not None and float(getattr(shape, "stroke_width", 0) or 0) > 0:
+        stroke_shape = copy.deepcopy(shape)
+        stroke_values = dict(getattr(stroke_shape, "values", {}) or {})
+        stroke_attributes = dict(stroke_values.get("attributes", {}) or {})
+        stroke_attributes["fill"] = "none"
+        stroke_values["fill"] = "none"
+        stroke_values["attributes"] = stroke_attributes
+        stroke_shape.values = stroke_values
+        stroke_shape.fill = None
+        if clip_refs:
+            stroke_mob = _clip_shape_to_mobjects(owner, stroke_shape, clip_refs,
+                lambda _owner, element: stock_get(element))
+        else:
+            stroke_mob = stock_get(stroke_shape)
+        if stroke_mob is not None:
+            layers.append(stroke_mob)
+    if not layers:
+        owner.svg_warnings.append("radialGradient produced no vector bands; source shape skipped")
+        return None
+    if gradient.get("focus") != gradient.get("center"):
+        owner.svg_warnings.append("offset radialGradient focus approximated with vector bands")
+    if inner_radius > 0:
+        owner.svg_warnings.append("radialGradient fr represented by sampled inner vector bands")
+    if gradient.get("spread", "pad") != "pad":
+        owner.svg_warnings.append("radialGradient repeat/reflect spread sampled as finite vector bands")
+    if not np.allclose(transform_coeffs, (1,0,0,1,0,0), atol=1e-10):
+        owner.svg_warnings.append("radialGradient gradientTransform applied to vector bands")
+    return m.VGroup(*layers)
+
+
+def _pattern_child_path(element):
+    """Read a simple filled SVG shape inside a pattern as PathOps geometry."""
+    tag = element.tag.rsplit("}", 1)[-1]
+    attrs = _style_map(element)
+    def number(key, default=0.0):
+        raw = str(attrs.get(key, default)).strip()
+        raw = re.sub(r"(?:px|pt|pc|mm|cm|in|em|ex)$", "", raw)
+        return float(raw or default)
+    if tag == "rect":
+        geo = se.Rect(x=number("x"), y=number("y"), width=number("width"),
+                      height=number("height"), rx=number("rx"), ry=number("ry"))
+    elif tag == "circle":
+        geo = se.Circle(cx=number("cx"), cy=number("cy"), r=number("r"))
+    elif tag == "ellipse":
+        geo = se.Ellipse(cx=number("cx"), cy=number("cy"), rx=number("rx"), ry=number("ry"))
+    elif tag == "path":
+        geo = se.Path(attrs.get("d", ""))
+    elif tag == "polygon":
+        geo = se.Polygon(points=attrs.get("points", ""))
+    elif tag == "polyline":
+        geo = se.Polyline(points=attrs.get("points", ""))
+    else:
+        return None, attrs
+    path = _pathops_from_element(geo, close_open=True, apply_transform=False)
+    matrix = _matrix_from_svg(attrs.get("transform"))
+    coeffs = (matrix.a,matrix.b,matrix.c,matrix.d,matrix.e,matrix.f)
+    if not np.allclose(coeffs,(1,0,0,1,0,0),atol=1e-10):
+        path = path.transform(*coeffs)
+    return path, attrs
+
+
+def _pattern_mobjects(owner, shape, pattern, clip_refs, stock_get):
+    """Tile simple pattern children as clipped, solid-color vector paths."""
+    import pathops
+
+    element = pattern.get("element")
+    target = _pathops_from_element(shape, close_open=True, apply_transform=True)
+    if element is None or not bool(target):
+        return stock_get(shape)
+    left, top, right, bottom = map(float, target.bounds)
+    bbox_w, bbox_h = max(right-left,1e-9), max(bottom-top,1e-9)
+    units = pattern.get("units","objectBoundingBox")
+    try:
+        pw = float(str(pattern.get("width","0")).rstrip("px"))
+        ph = float(str(pattern.get("height","0")).rstrip("px"))
+        px = float(str(pattern.get("x","0")).rstrip("px"))
+        py = float(str(pattern.get("y","0")).rstrip("px"))
+    except (TypeError,ValueError):
+        owner.svg_warnings.append("pattern width/height not numeric; vector solid fallback used")
+        return stock_get(shape)
+    if units == "objectBoundingBox":
+        px, py, pw, ph = px*bbox_w, py*bbox_h, pw*bbox_w, ph*bbox_h
+        origin_x, origin_y = left, top
+    elif units == "userSpaceOnUse":
+        origin_x, origin_y = 0.0, 0.0
+    else:
+        owner.svg_warnings.append(f"patternUnits={units} unsupported; vector solid fallback used")
+        return stock_get(shape)
+    if pw <= 1e-9 or ph <= 1e-9:
+        owner.svg_warnings.append("pattern has nonpositive tile dimensions; vector solid fallback used")
+        return stock_get(shape)
+    min_col = math.floor((left-px-origin_x)/pw)-1
+    max_col = math.ceil((right-px-origin_x)/pw)+1
+    min_row = math.floor((top-py-origin_y)/ph)-1
+    max_row = math.ceil((bottom-py-origin_y)/ph)+1
+    tile_count = (max_col-min_col+1)*(max_row-min_row+1)
+    children = [child for child in element if child.tag.rsplit("}",1)[-1] in
+                {"rect","circle","ellipse","path","polygon","polyline"}]
+    if tile_count * max(1,len(children)) > 20000:
+        owner.svg_warnings.append("pattern exceeds 20000 vector tiles; vector solid fallback used")
+        return stock_get(shape)
+    clips = [_clip_path_geometry(owner._svg_document, ident, ref_matrix, object_bbox)
+             for ident,ref_matrix,object_bbox in clip_refs]
+    content_units = pattern.get("content_units","userSpaceOnUse")
+    if content_units == "objectBoundingBox":
+        content_coeffs=(bbox_w,0,0,bbox_h,left,top)
+    else:
+        content_coeffs=(1,0,0,1,0,0)
+    pattern_matrix=pattern.get("matrix",se.Matrix())
+    pattern_coeffs=(pattern_matrix.a,pattern_matrix.b,pattern_matrix.c,
+                    pattern_matrix.d,pattern_matrix.e,pattern_matrix.f)
+    layers=[]
+    parent_values=getattr(shape,"values",{}) or {}
+    try:
+        parent_fill_opacity=_number(parent_values.get("fill-opacity"),1.0)
+    except (ValueError,TypeError):
+        parent_fill_opacity=1.0
+    for row in range(min_row,max_row+1):
+        for col in range(min_col,max_col+1):
+            tile_offset=(px+col*pw+origin_x,py+row*ph+origin_y)
+            for child in children:
+                child_path,attrs=_pattern_child_path(child)
+                if child_path is None or not bool(child_path):
+                    continue
+                fill=attrs.get("fill", "#000000").strip()
+                if fill.lower()=="none" or re.fullmatch(r"url\(#.*\)",fill):
+                    continue
+                try:
+                    rgb=_color(fill)
+                except (ValueError,TypeError):
+                    continue
+                color="#%02x%02x%02x"%rgb
+                p=child_path.transform(*content_coeffs)
+                p=p.transform(1,0,0,1,*tile_offset)
+                if not np.allclose(pattern_coeffs,(1,0,0,1,0,0),atol=1e-10):
+                    p=p.transform(*pattern_coeffs)
+                p=pathops.op(target,p,pathops.PathOp.INTERSECTION)
+                for clip in clips:
+                    p=pathops.op(p,clip,pathops.PathOp.INTERSECTION)
+                if not bool(p):
+                    continue
+                try:
+                    child_opacity=_number(attrs.get("opacity"),1.0)*_number(attrs.get("fill-opacity"),1.0)
+                    pattern_opacity=_number(_style_map(element).get("opacity"),1.0)
+                except (TypeError,ValueError):
+                    child_opacity=pattern_opacity=1.0
+                layer_shape=_new_clipped_shape(shape,_pathops_to_d(p),se.Color(color),paint_spec=color)
+                opacity=parent_fill_opacity*child_opacity*pattern_opacity
+                layer_shape.values["fill-opacity"]=str(opacity)
+                layer_shape.values.setdefault("attributes",{})["fill-opacity"]=str(opacity)
+                layer=stock_get(layer_shape)
+                if layer is not None:
+                    layers.append(layer)
+    # Draw the original stroke as an unfilled vector outline above the tiled fill.
+    if getattr(shape,"stroke",None) is not None and float(getattr(shape,"stroke_width",0) or 0)>0:
+        stroke_shape=copy.deepcopy(shape)
+        stroke_values=dict(getattr(stroke_shape,"values",{}) or {})
+        stroke_attrs=dict(stroke_values.get("attributes",{}) or {})
+        stroke_attrs["fill"]="none"
+        stroke_values["fill"]="none"
+        stroke_values["attributes"]=stroke_attrs
+        stroke_shape.values=stroke_values
+        stroke_shape.fill=None
+        if clip_refs:
+            stroke_mob=_clip_shape_to_mobjects(owner,stroke_shape,clip_refs,
+                lambda _owner,child_shape:stock_get(child_shape))
+        else:
+            stroke_mob=stock_get(stroke_shape)
+        if stroke_mob is not None:
+            layers.append(stroke_mob)
+    if not layers:
+        owner.svg_warnings.append("pattern produced no vector tiles; solid-color fallback used")
+        return stock_get(shape)
+    if units == "objectBoundingBox":
+        owner.svg_warnings.append("objectBoundingBox pattern content mapped into target bounds")
+    if not np.allclose(pattern_coeffs,(1,0,0,1,0,0),atol=1e-10):
+        owner.svg_warnings.append("patternTransform applied to vector tiles")
+    return m.VGroup(*layers)
+
+
 def _apply_svg_paints(owner, mob, shape):
     values = getattr(shape, "values", {}) or {}
     try:
@@ -374,7 +731,7 @@ def _apply_svg_paints(owner, mob, shape):
     elif ident in radial:
         colors, opacities = _sample_stops(radial[ident]["stops"], 3)
         mob.set_fill(colors[1], opacity=effective_fill * opacities[1], family=False)
-        warnings.append("radialGradient fell back to its middle stop color")
+        warnings.append("radialGradient solid-color fallback used where vector bands could not be built")
     elif ident in patterns:
         mob.set_fill(patterns[ident]["color"], opacity=effective_fill, family=False)
         warnings.append("pattern fill fell back to a solid average color")
@@ -956,79 +1313,105 @@ def _clip_shape_to_mobjects(owner, shape, clip_ids, original_get):
     return group if len(group) else None
 
 
-def install_svg_paint_patch(gradient_samples: int = 24):
-    """Patch stock SVGMobject in this Python process; geometry still imports as vectors."""
-    cls = m.SVGMobject
-    cls._svg_vector_gradient_samples = max(2, int(gradient_samples))
-    if getattr(cls, "_svg_vector_paint_patch", False):
-        return
-    original_init = cls.__init__
-    original_apply = cls.apply_style_to_mobject
-    original_hash_seed = cls.hash_seed.fget
-    original_get_mob = cls.get_mob_from_shape_element
-    original_get_mobjects = cls.get_mobjects_from
-
-    def patched_init(self, *args, **kwargs):
-        filename = kwargs.get("file_name", args[0] if args else None)
-        self._paint_servers = _parse_servers(Path(filename)) if filename is not None else ({}, {}, {})
-        self.gradient_samples = cls._svg_vector_gradient_samples
-        self.svg_warnings = []
-        return original_init(self, *args, **kwargs)
-
-    def patched_apply(self, mob, shape):
-        # The stock method is a staticmethod (mob, shape), not an instance method.
-        original_apply(mob, shape)
-        _apply_svg_paints(self, mob, shape)
-
-    def patched_get_mobjects(self, svg):
-        self._svg_document = svg
-        self._svg_clip_refs = _clip_refs_for_tree(svg)
-        return original_get_mobjects(self, svg)
-
-    def patched_get_mob(self, shape):
-        refs = getattr(self, "_svg_clip_refs", {}).get(id(shape), ())
-        if not refs:
-            return original_get_mob(self, shape)
-        try:
-            return _clip_shape_to_mobjects(self, shape, refs, original_get_mob)
-        except NotImplementedError as error:
-            if not hasattr(self, "svg_warnings"):
-                self.svg_warnings = []
-            self.svg_warnings.append(str(error))
-            return original_get_mob(self, shape)
-        except Exception as error:
-            if not hasattr(self, "svg_warnings"):
-                self.svg_warnings = []
-            self.svg_warnings.append(f"clipPath left unclipped after vector conversion error: {error}")
-            return original_get_mob(self, shape)
-
-    def patched_hash_seed(self):
-        # Prevent an earlier stock-style cache entry from bypassing this patch and
-        # prevent cached ramps with a different sample count from being reused.
-        return (*original_hash_seed(self), "svg-vector-paint-clip-v5", self.gradient_samples)
-
-    cls.__init__ = patched_init
-    cls.apply_style_to_mobject = patched_apply
-    cls.get_mobjects_from = patched_get_mobjects
-    cls.get_mob_from_shape_element = patched_get_mob
-    cls.hash_seed = property(patched_hash_seed)
-    cls._svg_vector_paint_patch = True
-
-
 class VectorSVG(m.SVGMobject):
-    """Direct SVG geometry import with best-effort linear gradients; never rasterizes."""
+    """Isolated vector SVG importer; stock ``SVGMobject`` is never patched.
 
-    def __init__(self, file_name: str | Path, gradient_samples: int = 24, **kwargs):
+    Use this class for enhanced paint and clip handling. Its paths remain vector
+    geometry; the class does not rasterize unsupported SVG features.
+    """
+
+    _default_gradient_samples = 24
+
+    def __init__(self, file_name: str | Path, gradient_samples: int | None = None, **kwargs):
         self._paint_servers = _parse_servers(Path(file_name))
-        self.gradient_samples = max(2, int(gradient_samples))
+        samples = self._default_gradient_samples if gradient_samples is None else gradient_samples
+        self.gradient_samples = max(2, int(samples))
         self.svg_warnings: list[str] = []
+        self._svg_clip_refs = {}
+        self._svg_document = None
         super().__init__(file_name=file_name, **kwargs)
 
-    def _linear_direction(self, shape, gradient: dict) -> np.ndarray:
-        return _linear_direction(shape, gradient)
+    @property
+    def hash_seed(self):
+        """Keep vector-patched cache entries separate from stock SVG cache entries."""
+        return (*super().hash_seed, "svg-vector-paint-clip-isolated-v1", self.gradient_samples)
+
+    def get_mobjects_from(self, svg):
+        """Remember the parsed SVG tree for this instance's clip-path conversion."""
+        self._svg_document = svg
+        self._svg_clip_refs = _clip_refs_for_tree(svg)
+        return super().get_mobjects_from(svg)
+
+    def get_mob_from_shape_element(self, shape):
+        """Convert paints/clips through vector geometry, without touching base class."""
+        refs = getattr(self, "_svg_clip_refs", {}).get(id(shape), ())
+        stock_get = super().get_mob_from_shape_element
+        values = getattr(shape, "values", {}) or {}
+        raw_fill = str(values.get("fill", "") or "").strip()
+        if isinstance(shape, se.Text):
+            try:
+                text_mob = _svg_text_to_vector_mobject(self, shape)
+                if text_mob is not None:
+                    return text_mob
+            except Exception as error:
+                self.svg_warnings.append(f"SVG text-to-vector conversion failed: {error}")
+                return None
+        match = re.fullmatch(r"url\(#([^)]*)\)", raw_fill)
+        if match:
+            radial = getattr(self, "_paint_servers", ({}, {}, {}))[1]
+            gradient = radial.get(match.group(1))
+            if gradient is not None:
+                try:
+                    return _radial_gradient_mobjects(
+                        self, shape, gradient, refs,
+                        lambda element: stock_get(element),
+                    )
+                except Exception as error:
+                    self.svg_warnings.append(f"radialGradient vector bands failed: {error}")
+            patterns = getattr(self, "_paint_servers", ({}, {}, {}))[2]
+            pattern = patterns.get(match.group(1))
+            if pattern is not None:
+                try:
+                    return _pattern_mobjects(
+                        self, shape, pattern, refs, lambda element: stock_get(element)
+                    )
+                except Exception as error:
+                    self.svg_warnings.append(f"pattern vector tiling failed: {error}")
+        if not refs:
+            return stock_get(shape)
+        try:
+            return _clip_shape_to_mobjects(
+                self, shape, refs, lambda owner, element: stock_get(element)
+            )
+        except NotImplementedError as error:
+            self.svg_warnings.append(str(error))
+            return stock_get(shape)
+        except Exception as error:
+            self.svg_warnings.append(
+                f"clipPath left unmodified after vector conversion error: {error}"
+            )
+            return stock_get(shape)
 
     def apply_style_to_mobject(self, mob, shape):
+        """Apply stock style, then this instance's vector paint-server interpretation."""
         super().apply_style_to_mobject(mob, shape)
-        # When the base class is globally patched, its method already applied paints.
-        if not getattr(m.SVGMobject, "_svg_vector_paint_patch", False):
-            _apply_svg_paints(self, mob, shape)
+        _apply_svg_paints(self, mob, shape)
+
+
+def install_svg_paint_patch(gradient_samples: int = 24):
+    """Configure and return the isolated ``VectorSVG`` class.
+
+    Despite the historical function name, this does **not** monkey-patch
+    ``manimgx.SVGMobject``. Existing scenes and other ManimGX SVG operations are
+    unaffected. Use the returned class for opt-in enhanced vector import::
+
+        VectorSVG = install_svg_paint_patch(gradient_samples=32)
+        art = VectorSVG("art.svg")
+
+    Unsupported features remain vector fallbacks or warnings, never raster images.
+    """
+    VectorSVG._default_gradient_samples = max(2, int(gradient_samples))
+    return VectorSVG
+
+
+__all__ = ["install_svg_paint_patch", "VectorSVG"]

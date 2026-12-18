@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450">
+<defs>
+<radialGradient id="rad"><stop stop-color="#ffffff"/><stop offset=".5" stop-color="#00ccff"/><stop offset="1" stop-color="#001144"/></radialGradient>
+<pattern id="checks" width="24" height="24" patternUnits="userSpaceOnUse"><rect width="12" height="12" fill="#ffcc00"/><rect x="12" y="12" width="12" height="12" fill="#cc2244"/></pattern>
+<clipPath id="clip"><circle cx="610" cy="115" r="80"/></clipPath>
+</defs>
+<rect width="800" height="450" fill="#101010"/>
+<rect x="20" y="20" width="230" height="170" fill="url(#checks)" stroke="#ffffff" stroke-width="4"/>
+<circle cx="390" cy="105" r="85" fill="url(#rad)" stroke="#ffffff" stroke-width="4"/>
+<g clip-path="url(#clip)"><rect x="520" y="20" width="180" height="180" fill="#11bb66"/><path d="M500 20 720 200M500 60 680 220" stroke="#ffffff" stroke-width="16"/></g>
+<rect x="30" y="265" width="740" height="130" rx="16" fill="#664422" stroke="#ffffff" stroke-width="4"/>
+<text x="55" y="345" font-size="32" fill="#ffffff">pattern / radial / clip</text>
+</svg>
